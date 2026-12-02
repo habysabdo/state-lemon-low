@@ -1,0 +1,6 @@
+{
+  "name": "Lemon Check — Internal",
+  "description": "Internal Field Service Consultant lemon law triage tool for reviewing vehicle repair histories against state patterns.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
