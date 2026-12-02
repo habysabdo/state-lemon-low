@@ -319,10 +319,17 @@ async function loadFscHubSnapshot(forceRefresh = false): Promise<FscHubCache> {
 }
 
 function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error("GEMINI_API_KEY is not configured on the server.");
+  const apiKey = (
+    process.env.GEMINI_API_KEY ||
+    process.env.API_KEY ||
+    process.env.GOOGLE_API_KEY ||
+    ""
+  ).trim();
+
+  if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
+    throw new Error("MISSING_GEMINI_API_KEY");
   }
+
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
@@ -524,7 +531,13 @@ STRICT RULES:
     ];
 
     if (pastedText) {
-      promptLines.push("\n--- PASTED REPAIR ORDER / CASE TEXT ---\n" + pastedText);
+      // Collapse excessive blank lines/whitespace from copied Salesforce/DealerCONNECT pages
+      const normalizedText = pastedText
+        .replace(/\r\n/g, "\n")
+        .replace(/[ \t]{3,}/g, "  ")
+        .replace(/\n{3,}/g, "\n\n")
+        .slice(0, 80000);
+      promptLines.push("\n--- PASTED REPAIR ORDER / CASE TEXT ---\n" + normalizedText);
     }
 
     parts.push({ text: promptLines.join("\n") });
@@ -603,32 +616,42 @@ STRICT RULES:
       required: ["visits", "hints"],
     };
 
+    const isInvalidKeyError = (err: unknown): boolean => {
+      const msg = (err instanceof Error ? err.message : String(err || "")).toLowerCase();
+      return msg.includes("api_key_invalid") || msg.includes("api key not valid");
+    };
+
     const isTransientBusyError = (err: unknown): boolean => {
-      const msg = err instanceof Error ? err.message : String(err || "");
-      const lower = msg.toLowerCase();
+      const msg = (err instanceof Error ? err.message : String(err || "")).toLowerCase();
       return (
-        lower.includes("503") ||
-        lower.includes("unavailable") ||
-        lower.includes("high demand") ||
-        lower.includes("overloaded") ||
-        lower.includes("429") ||
-        lower.includes("resource_exhausted") ||
-        lower.includes("deadline_exceeded") ||
-        lower.includes("timeout")
+        msg.includes("503") ||
+        msg.includes("unavailable") ||
+        msg.includes("high demand") ||
+        msg.includes("overloaded") ||
+        msg.includes("429") ||
+        msg.includes("resource_exhausted") ||
+        msg.includes("deadline_exceeded") ||
+        msg.includes("timeout")
       );
     };
 
     const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-    // Try gemini-4-hydrogen first; on 503 high-demand spikes fail over immediately to gemini-3.1-flash-lite
-    const attempts: Array<{ model: string; delayBeforeMs: number; useLowThinking: boolean }> = [
-      { model: "gemini-4-hydrogen", delayBeforeMs: 0, useLowThinking: true },
-      { model: "gemini-3.1-flash-lite", delayBeforeMs: 200, useLowThinking: false },
-      { model: "gemini-3.1-flash-lite", delayBeforeMs: 1000, useLowThinking: false },
-      { model: "gemini-4-hydrogen", delayBeforeMs: 1200, useLowThinking: true },
+    // Retry gemini-4-hydrogen with exponential backoff on transient 503/429 high-demand spikes
+    const attempts: Array<{
+      model: string;
+      isPrimary: boolean;
+      delayBeforeMs: number;
+      useLowThinking: boolean;
+    }> = [
+      { model: "gemini-4-hydrogen", isPrimary: true, delayBeforeMs: 0, useLowThinking: true },
+      { model: "gemini-4-hydrogen", isPrimary: true, delayBeforeMs: 1000, useLowThinking: true },
+      { model: "gemini-4-hydrogen", isPrimary: true, delayBeforeMs: 2500, useLowThinking: true },
+      { model: "gemini-4-hydrogen", isPrimary: true, delayBeforeMs: 4500, useLowThinking: false },
     ];
 
     let responseText = "";
+    let primaryError: unknown = null;
     let lastError: unknown = null;
 
     for (const attempt of attempts) {
@@ -650,23 +673,38 @@ STRICT RULES:
         });
         responseText = (response.text ?? "").trim();
         if (responseText) {
+          primaryError = null;
           lastError = null;
           break;
         }
       } catch (err: unknown) {
         lastError = err;
-        if (!isTransientBusyError(err)) {
+        if (attempt.isPrimary) {
+          primaryError = err;
+        }
+        const errMsg = err instanceof Error ? err.message : String(err);
+        console.error(`[parse-ro] ${attempt.model} failed:`, errMsg.slice(0, 260));
+
+        // Only abort immediately if the API key itself is invalid for all models
+        if (isInvalidKeyError(err)) {
+          throw err;
+        }
+        // If primary failed with a non-transient error (e.g., 400 bad request / 403), still allow backup attempt once;
+        // if backup fails with anything, continue to remaining primary retries.
+        if (attempt.isPrimary && !isTransientBusyError(err) && attempt.delayBeforeMs > 0) {
           throw err;
         }
       }
     }
 
-    if (lastError) {
-      throw lastError;
+    if (!responseText && (primaryError || lastError)) {
+      throw primaryError || lastError;
     }
 
     if (!responseText) {
-      res.status(502).json({ error: "No structured data was returned while reading the repair orders. Please try again or enter visits manually." });
+      res.status(502).json({
+        error: "No structured data was returned while reading the repair orders. Please try again or enter visits manually.",
+      });
       return;
     }
 
@@ -676,7 +714,6 @@ STRICT RULES:
     const rawMessage = err instanceof Error ? err.message : "Failed to read repair order.";
     let cleanMessage = rawMessage;
 
-    // Extract clean message if Google API error came back as a JSON string
     try {
       const maybeJson = JSON.parse(rawMessage);
       if (maybeJson?.error?.message) {
@@ -687,13 +724,26 @@ STRICT RULES:
     }
 
     const lower = rawMessage.toLowerCase();
-    if (
-      lower.includes("api_key_invalid") ||
-      lower.includes("permission_denied") ||
-      lower.includes("gemini_api_key")
-    ) {
+
+    if (rawMessage === "MISSING_GEMINI_API_KEY") {
       res.status(500).json({
-        error: "Unable to connect to the document reader service. Check that GEMINI_API_KEY is set in Settings > Secrets, or add visits manually in the table.",
+        error:
+          "GEMINI_API_KEY is not configured in this app environment. Open Settings > Secrets in AI Studio to attach a Gemini API key, or add visits manually in the table.",
+      });
+      return;
+    }
+
+    if (lower.includes("api_key_invalid") || lower.includes("api key not valid")) {
+      res.status(401).json({
+        error:
+          "The configured GEMINI_API_KEY was rejected as invalid. Check or re-select your API key in Settings > Secrets, or add visits manually.",
+      });
+      return;
+    }
+
+    if (lower.includes("permission_denied")) {
+      res.status(403).json({
+        error: `Document reader permission denied (403): ${cleanMessage}. Verify your API key in Settings > Secrets, or add visits manually.`,
       });
       return;
     }
@@ -705,14 +755,16 @@ STRICT RULES:
       lower.includes("overloaded")
     ) {
       res.status(503).json({
-        error: "The AI reader is temporarily busy due to high demand (503), even after automatic retry and backup model fallback. Click Retry in a few seconds, or add visits manually below.",
+        error:
+          "The AI reader is temporarily busy due to high demand (503), even after automatic retries. Wait a few seconds and click Retry, or add visits manually below.",
       });
       return;
     }
 
     if (lower.includes("429") || lower.includes("resource_exhausted")) {
       res.status(429).json({
-        error: "AI reader rate limit reached (429). Wait a moment and click Retry, or check your API key quota in Settings > Secrets.",
+        error:
+          "AI reader rate limit or quota reached (429). Wait a moment and click Retry, or select a billing-enabled API key in Settings > Secrets.",
       });
       return;
     }
